@@ -12,6 +12,108 @@ import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 type McpCatalogApiData =
   archestraApiTypes.CreateInternalMcpCatalogItemData["body"];
 
+type LocalConfigFormValue = NonNullable<McpCatalogFormValues["localConfig"]>;
+type LocalConfigEnvironment = LocalConfigFormValue["environment"][number];
+type AdditionalHeader = NonNullable<
+  McpCatalogFormValues["additionalHeaders"]
+>[number];
+
+export type ParsedPastedMcpServerConfig = {
+  name?: string;
+  serverType?: "remote" | "local";
+  serverUrl?: string;
+  authMethod?: McpCatalogFormValues["authMethod"];
+  additionalHeaders?: AdditionalHeader[];
+  localConfig?: Partial<LocalConfigFormValue>;
+};
+
+type InputConfig = {
+  id: string;
+  description?: string;
+  password?: boolean;
+};
+
+type ServerConfigSelection = {
+  name?: string;
+  config: Record<string, unknown>;
+};
+
+const SECRET_KEY_PATTERN =
+  /(TOKEN|SECRET|PASSWORD|PASSWD|API[_-]?KEY|ACCESS[_-]?KEY|AUTH|CREDENTIAL|PAT)/i;
+
+const DOCKER_FLAG_VALUE_NAMES = new Set([
+  "-e",
+  "--env",
+  "--env-file",
+  "-p",
+  "--publish",
+  "-v",
+  "--volume",
+  "--name",
+  "--network",
+  "--platform",
+  "--pull",
+  "-w",
+  "--workdir",
+  "-u",
+  "--user",
+]);
+
+const DOCKER_FLAG_PREFIXES = [
+  "--env=",
+  "--env-file=",
+  "--publish=",
+  "--volume=",
+  "--name=",
+  "--network=",
+  "--platform=",
+  "--pull=",
+  "--workdir=",
+  "--user=",
+];
+
+export function parsePastedMcpServerConfig(
+  rawConfig: string,
+): ParsedPastedMcpServerConfig | null {
+  const trimmed = rawConfig.trim();
+  if (!trimmed) return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (Array.isArray(parsed)) {
+    const argumentsArray = asStringArray(parsed);
+    if (!argumentsArray.length) return null;
+    return {
+      serverType: "local",
+      localConfig: {
+        arguments: argumentsArray.join("\n"),
+      },
+    };
+  }
+
+  if (!isRecord(parsed)) return null;
+
+  if (isExternalCatalogManifest(parsed)) {
+    return pickPastedConfigValues(
+      transformExternalCatalogToFormValues(parsed as never),
+    );
+  }
+
+  const selection = selectServerConfig(parsed);
+  if (!selection) return null;
+
+  const inputs = collectInputs(parsed);
+  const remoteConfig = parseRemoteServerConfig(selection, inputs);
+  if (remoteConfig) return remoteConfig;
+
+  return parseLocalServerConfig(selection, inputs);
+}
+
 // Transform function to convert form values to API format
 export function transformFormToApiData(
   values: McpCatalogFormValues,
@@ -944,6 +1046,306 @@ function getOAuthGrantType(
     "client_credentials"
     ? "client_credentials"
     : "authorization_code";
+}
+
+function pickPastedConfigValues(
+  values: McpCatalogFormValues,
+): ParsedPastedMcpServerConfig {
+  return {
+    name: values.name,
+    serverType: values.serverType,
+    serverUrl: values.serverUrl,
+    authMethod: values.authMethod,
+    additionalHeaders: values.additionalHeaders,
+    localConfig: values.localConfig,
+  };
+}
+
+function isExternalCatalogManifest(
+  value: Record<string, unknown>,
+): boolean {
+  if (!isRecord(value.server)) return false;
+  if (!("type" in value.server)) return false;
+  return typeof value.name === "string" || typeof value.display_name === "string";
+}
+
+function selectServerConfig(
+  root: Record<string, unknown>,
+): ServerConfigSelection | null {
+  for (const collectionKey of ["mcpServers", "servers"]) {
+    const collection = root[collectionKey];
+    if (!isRecord(collection)) continue;
+
+    for (const [name, config] of Object.entries(collection)) {
+      if (isRecord(config) && hasServerConfigShape(config)) {
+        return { name, config };
+      }
+    }
+  }
+
+  if (hasServerConfigShape(root)) {
+    return {
+      name:
+        asString(root.display_name) ??
+        asString(root.displayName) ??
+        asString(root.name),
+      config: root,
+    };
+  }
+
+  for (const [name, config] of Object.entries(root)) {
+    if (isRecord(config) && hasServerConfigShape(config)) {
+      return { name, config };
+    }
+  }
+
+  return null;
+}
+
+function hasServerConfigShape(value: Record<string, unknown>): boolean {
+  return Boolean(
+    asString(value.command) ||
+      asString(value.url) ||
+      asString(value.serverUrl) ||
+      asStringArray(value.args).length > 0 ||
+      asStringArray(value.arguments).length > 0 ||
+      isRecord(value.env) ||
+      isRecord(value.environment),
+  );
+}
+
+function parseRemoteServerConfig(
+  selection: ServerConfigSelection,
+  inputs: Map<string, InputConfig>,
+): ParsedPastedMcpServerConfig | null {
+  const url = asString(selection.config.url) ?? asString(selection.config.serverUrl);
+  if (!url) return null;
+
+  const additionalHeaders = parseHeaders(selection.config.headers, inputs);
+
+  return {
+    name: selection.name,
+    serverType: "remote",
+    serverUrl: url,
+    authMethod: additionalHeaders.length > 0 ? "auth_header" : "none",
+    additionalHeaders,
+  };
+}
+
+function parseLocalServerConfig(
+  selection: ServerConfigSelection,
+  inputs: Map<string, InputConfig>,
+): ParsedPastedMcpServerConfig | null {
+  const command = asString(selection.config.command) ?? "";
+  const args =
+    asStringArray(selection.config.args).length > 0
+      ? asStringArray(selection.config.args)
+      : asStringArray(selection.config.arguments);
+  const environment = parseEnvironment(
+    selection.config.env ?? selection.config.environment,
+    inputs,
+  );
+  const dockerImage =
+    asString(selection.config.docker_image) ??
+    asString(selection.config.dockerImage) ??
+    inferDockerImage(command, args);
+  const dockerConfig = parseDockerArgsToLocalConfig(
+    command,
+    args,
+    dockerImage,
+  );
+  const parsedCommand = dockerConfig ? (dockerConfig.command ?? "") : command;
+  const parsedArguments = dockerConfig ? (dockerConfig.arguments ?? []) : args;
+  const transportType = normalizeTransportType(
+    selection.config.transportType ?? selection.config.transport ?? selection.config.type,
+  );
+
+  if (!command && !args.length && !dockerImage && !environment.length) {
+    return null;
+  }
+
+  return {
+    name: selection.name,
+    serverType: "local",
+    localConfig: {
+      command: parsedCommand,
+      arguments: parsedArguments.join("\n"),
+      environment,
+      dockerImage: dockerConfig?.dockerImage ?? dockerImage ?? "",
+      transportType: dockerConfig?.transportType ?? transportType,
+      httpPort: dockerConfig?.httpPort?.toString(),
+    },
+  };
+}
+
+function parseHeaders(
+  headers: unknown,
+  inputs: Map<string, InputConfig>,
+): AdditionalHeader[] {
+  if (!isRecord(headers)) return [];
+
+  return Object.entries(headers).flatMap(([headerName, rawValue]) => {
+    const value = stringifyScalar(rawValue);
+    if (value == null) return [];
+
+    const inputId = getInputId(value);
+    const input = inputId ? inputs.get(inputId) : undefined;
+    const isBearer = /^Bearer\s+/i.test(value);
+    const headerValue = value.replace(/^Bearer\s+/i, "");
+    const isPrompted =
+      Boolean(input) || looksLikePlaceholder(headerValue) || Boolean(input?.password);
+
+    return [
+      {
+        headerName,
+        promptOnInstallation: isPrompted,
+        required: isPrompted,
+        value: isPrompted ? undefined : isBearer ? headerValue : value,
+        description: input?.description ?? "",
+        includeBearerPrefix: isBearer,
+        sensitive: isPrompted,
+      },
+    ];
+  });
+}
+
+function parseEnvironment(
+  env: unknown,
+  inputs: Map<string, InputConfig>,
+): LocalConfigEnvironment[] {
+  if (!isRecord(env)) return [];
+
+  return Object.entries(env).flatMap(([key, rawValue]) => {
+    const value = stringifyScalar(rawValue);
+    if (value == null) return [];
+
+    const inputId = getInputId(value);
+    const input = inputId ? inputs.get(inputId) : undefined;
+    const isSecret =
+      Boolean(input?.password) ||
+      SECRET_KEY_PATTERN.test(key) ||
+      looksLikePlaceholder(value);
+    const promptOnInstallation = Boolean(input) || looksLikePlaceholder(value);
+
+    return [
+      {
+        key,
+        type: getEnvironmentValueType(rawValue, isSecret),
+        value: promptOnInstallation ? undefined : value,
+        promptOnInstallation,
+        required: promptOnInstallation,
+        description: input?.description ?? "",
+      },
+    ];
+  });
+}
+
+function collectInputs(root: Record<string, unknown>): Map<string, InputConfig> {
+  const inputs = new Map<string, InputConfig>();
+  if (!Array.isArray(root.inputs)) return inputs;
+
+  for (const input of root.inputs) {
+    if (!isRecord(input)) continue;
+    const id = asString(input.id);
+    if (!id) continue;
+    inputs.set(id, {
+      id,
+      description: asString(input.description),
+      password: input.password === true,
+    });
+  }
+
+  return inputs;
+}
+
+function inferDockerImage(command: string, args: string[]): string | undefined {
+  if (command !== "docker") return undefined;
+
+  const runIndex = args.indexOf("run");
+  const startIndex = runIndex === -1 ? 0 : runIndex + 1;
+
+  for (let index = startIndex; index < args.length; index += 1) {
+    const arg = args[index];
+    if (!arg) continue;
+    if (DOCKER_FLAG_PREFIXES.some((prefix) => arg.startsWith(prefix))) {
+      continue;
+    }
+    if (DOCKER_FLAG_VALUE_NAMES.has(arg)) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    return arg;
+  }
+
+  return undefined;
+}
+
+function normalizeTransportType(
+  value: unknown,
+): "stdio" | "streamable-http" | undefined {
+  const normalized = asString(value)?.toLowerCase();
+  if (normalized === "stdio") return "stdio";
+  if (normalized === "streamable-http" || normalized === "http") {
+    return "streamable-http";
+  }
+  return undefined;
+}
+
+function getEnvironmentValueType(
+  value: unknown,
+  isSecret: boolean,
+): LocalConfigEnvironment["type"] {
+  if (isSecret) return "secret";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number") return "number";
+  return "plain_text";
+}
+
+function getInputId(value: string): string | null {
+  const match = value.match(/\$\{input:([^}]+)\}/);
+  return match?.[1] ?? null;
+}
+
+function looksLikePlaceholder(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    /^\$\{[^}]+\}$/.test(trimmed) ||
+    /^<[^>]+>$/.test(trimmed) ||
+    /^YOUR[_-]?[A-Z0-9_-]+$/i.test(trimmed) ||
+    /TOKEN_HERE|API_KEY_HERE|SECRET_HERE|PASSWORD_HERE/i.test(trimmed)
+  );
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function asStringArray(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => stringifyScalar(item))
+      .filter((item): item is string => typeof item === "string");
+  }
+  if (typeof value === "string") {
+    return value
+      .split("\n")
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function stringifyScalar(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /**

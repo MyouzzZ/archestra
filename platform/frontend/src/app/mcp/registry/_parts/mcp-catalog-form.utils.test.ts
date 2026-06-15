@@ -1,10 +1,120 @@
 import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 import {
   buildCloneFormValues,
+  parsePastedMcpServerConfig,
   transformCatalogItemToFormValues,
   transformExternalCatalogToFormValues,
   transformFormToApiData,
 } from "./mcp-catalog-form.utils";
+
+describe("parsePastedMcpServerConfig", () => {
+  it("parses pasted JSON argument arrays", () => {
+    expect(parsePastedMcpServerConfig('["server.js", "--verbose"]')).toEqual({
+      serverType: "local",
+      localConfig: {
+        arguments: "server.js\n--verbose",
+      },
+    });
+  });
+
+  it("parses local mcpServers configs with docker args and env placeholders", () => {
+    const result = parsePastedMcpServerConfig(
+      JSON.stringify({
+        mcpServers: {
+          sonarqube: {
+            command: "docker",
+            args: [
+              "run",
+              "--init",
+              "--pull=always",
+              "-i",
+              "--rm",
+              "-e",
+              "SONARQUBE_TOKEN",
+              "-e",
+              "SONARQUBE_ORG",
+              "mcp/sonarqube",
+            ],
+            env: {
+              SONARQUBE_TOKEN: "<token>",
+              SONARQUBE_ORG: "my-org",
+            },
+          },
+        },
+      }),
+    );
+
+    expect(result).toMatchObject({
+      name: "sonarqube",
+      serverType: "local",
+      localConfig: {
+        command: "",
+        arguments: "",
+        dockerImage: "mcp/sonarqube",
+      },
+    });
+    expect(result?.localConfig?.environment).toEqual([
+      {
+        key: "SONARQUBE_TOKEN",
+        type: "secret",
+        value: undefined,
+        promptOnInstallation: true,
+        required: true,
+        description: "",
+      },
+      {
+        key: "SONARQUBE_ORG",
+        type: "plain_text",
+        value: "my-org",
+        promptOnInstallation: false,
+        required: false,
+        description: "",
+      },
+    ]);
+  });
+
+  it("parses remote server configs with input-backed headers", () => {
+    const result = parsePastedMcpServerConfig(
+      JSON.stringify({
+        servers: {
+          github: {
+            type: "http",
+            url: "https://api.githubcopilot.com/mcp/",
+            headers: {
+              Authorization: "Bearer ${input:github_mcp_pat}",
+            },
+          },
+        },
+        inputs: [
+          {
+            type: "promptString",
+            id: "github_mcp_pat",
+            description: "GitHub Personal Access Token",
+            password: true,
+          },
+        ],
+      }),
+    );
+
+    expect(result).toMatchObject({
+      name: "github",
+      serverType: "remote",
+      serverUrl: "https://api.githubcopilot.com/mcp/",
+      authMethod: "auth_header",
+      additionalHeaders: [
+        {
+          headerName: "Authorization",
+          promptOnInstallation: true,
+          required: true,
+          value: undefined,
+          description: "GitHub Personal Access Token",
+          includeBearerPrefix: true,
+          sensitive: true,
+        },
+      ],
+    });
+  });
+});
 
 describe("transformFormToApiData", () => {
   it("maps custom auth and additional headers into userConfig", () => {

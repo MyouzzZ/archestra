@@ -18,7 +18,7 @@ import {
   Users,
 } from "lucide-react";
 import Link from "next/link";
-import type { ReactNode } from "react";
+import type { ClipboardEvent, ReactNode } from "react";
 import { lazy, useEffect, useMemo, useRef, useState } from "react";
 import { type UseFormReturn, useFieldArray, useForm } from "react-hook-form";
 import { AgentIconPicker } from "@/components/agent-icon-picker";
@@ -99,6 +99,7 @@ import {
   type McpCatalogFormValues,
 } from "./mcp-catalog-form.types";
 import {
+  parsePastedMcpServerConfig,
   transformCatalogItemToFormValues,
   transformFormToApiData,
 } from "./mcp-catalog-form.utils";
@@ -402,6 +403,83 @@ export function McpCatalogForm({
     if (next.some((envVar, i) => envVar !== envVars[i])) {
       form.setValue("localConfig.environment", next, { shouldDirty: true });
     }
+  };
+
+  const applyPastedMcpServerConfig = (rawConfig: string): boolean => {
+    const parsed = parsePastedMcpServerConfig(rawConfig);
+    if (!parsed) return false;
+
+    if (parsed.name && !form.getValues("name")?.trim()) {
+      form.setValue("name", parsed.name, { shouldDirty: true });
+    }
+
+    if (parsed.serverType) {
+      form.setValue("serverType", parsed.serverType, { shouldDirty: true });
+    }
+
+    if (parsed.serverUrl !== undefined) {
+      form.setValue("serverUrl", parsed.serverUrl, { shouldDirty: true });
+    }
+
+    if (parsed.authMethod) {
+      form.setValue("authMethod", parsed.authMethod, { shouldDirty: true });
+    }
+
+    if (parsed.additionalHeaders) {
+      form.setValue("additionalHeaders", parsed.additionalHeaders, {
+        shouldDirty: true,
+      });
+    }
+
+    const localConfig = parsed.localConfig;
+    if (localConfig) {
+      if (localConfig.command !== undefined) {
+        form.setValue("localConfig.command", localConfig.command, {
+          shouldDirty: true,
+        });
+      }
+      if (localConfig.arguments !== undefined) {
+        form.setValue("localConfig.arguments", localConfig.arguments, {
+          shouldDirty: true,
+        });
+      }
+      if (localConfig.environment !== undefined) {
+        form.setValue("localConfig.environment", localConfig.environment, {
+          shouldDirty: true,
+        });
+      }
+      if (localConfig.dockerImage !== undefined) {
+        form.setValue("localConfig.dockerImage", localConfig.dockerImage, {
+          shouldDirty: true,
+        });
+      }
+      if (localConfig.transportType !== undefined) {
+        form.setValue("localConfig.transportType", localConfig.transportType, {
+          shouldDirty: true,
+        });
+      }
+      if (localConfig.httpPort !== undefined) {
+        form.setValue("localConfig.httpPort", localConfig.httpPort, {
+          shouldDirty: true,
+        });
+      }
+      if (localConfig.httpPath !== undefined) {
+        form.setValue("localConfig.httpPath", localConfig.httpPath, {
+          shouldDirty: true,
+        });
+      }
+    }
+
+    return true;
+  };
+
+  const handleMcpConfigPaste = (
+    event: ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>,
+  ) => {
+    const pastedText = event.clipboardData.getData("text");
+    if (!pastedText) return;
+    if (!applyPastedMcpServerConfig(pastedText)) return;
+    event.preventDefault();
   };
 
   useEffect(() => {
@@ -1279,6 +1357,7 @@ export function McpCatalogForm({
                           placeholder="https://api.example.com/mcp"
                           className="font-mono"
                           autoComplete={MCP_CONFIG_AUTOCOMPLETE}
+                          onPaste={handleMcpConfigPaste}
                           {...field}
                         />
                       </FormControl>
@@ -1304,6 +1383,7 @@ export function McpCatalogForm({
                             placeholder="node"
                             className="font-mono"
                             autoComplete={MCP_CONFIG_AUTOCOMPLETE}
+                            onPaste={handleMcpConfigPaste}
                             {...field}
                           />
                         </FormControl>
@@ -1330,6 +1410,7 @@ export function McpCatalogForm({
                           <Textarea
                             placeholder={`/path/to/server.js\n--verbose`}
                             className="font-mono min-h-20"
+                            onPaste={handleMcpConfigPaste}
                             {...field}
                           />
                         </FormControl>
